@@ -5,7 +5,8 @@ on:
   push:
     branches: [ main, master ]
     paths:
-      - 'saatea-castle-master.zip'
+      - '**.zip'
+      - '**/project.godot'
       - '.github/workflows/master.yml'
 
 permissions:
@@ -23,73 +24,79 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Robustly create output folders, even if a previous upload accidentally
-      # left a regular file named reports/artifacts. Extract ZIP safely and
-      # normalize common archive layouts into the expected project/ directory.
-      - name: Prepare workspace and extract project package
+      - name: Locate package, extract safely, and normalize Godot project root
         run: |
           set -Eeuo pipefail
           python - <<'PY'
           from pathlib import Path
-          import zipfile, shutil, sys
+          import zipfile, shutil
 
           root = Path.cwd()
-          for name in ("reports", "artifacts"):
-              p = root / name
-              if p.exists() and not p.is_dir():
-                  p.unlink()
-              p.mkdir(parents=True, exist_ok=True)
+          (root / "reports").mkdir(exist_ok=True)
+          (root / "artifacts").mkdir(exist_ok=True)
 
-          archive = root / "saatea-castle-master.zip"
-          if archive.is_file():
+          # First accept a project already checked into the repository.
+          project_files = list(root.rglob("project.godot"))
+          project_files = [p for p in project_files if ".git" not in p.parts and "godot-bin" not in p.parts]
+
+          # Otherwise search for any ZIP in the checkout, not just one fixed filename.
+          archives = [p for p in root.rglob("*.zip") if ".git" not in p.parts]
+          if not project_files and not archives:
+              listing = sorted(str(p.relative_to(root)) for p in root.iterdir())
+              raise SystemExit(
+                  "NO GAME PROJECT OR ZIP FOUND in repository checkout. "
+                  "Upload the game project files or its ZIP to the repository, then rerun. "
+                  f"Repository root entries: {listing}"
+              )
+
+          for archive in archives:
+              print(f"Checking archive: {archive.relative_to(root)}")
               with zipfile.ZipFile(archive) as z:
                   bad = z.testzip()
                   if bad:
-                      raise SystemExit(f"ZIP integrity error in member: {bad}")
-                  # Reject absolute paths and parent traversal in archive members.
+                      raise SystemExit(f"Corrupt ZIP member {bad} in {archive.name}")
                   for item in z.infolist():
                       dest = (root / item.filename).resolve()
                       if root.resolve() not in dest.parents and dest != root.resolve():
-                          raise SystemExit(f"Unsafe ZIP path: {item.filename}")
+                          raise SystemExit(f"Unsafe ZIP path in {archive.name}: {item.filename}")
                   z.extractall(root)
-              print(f"Extracted {archive.name}")
-          else:
-              print("ZIP not found in repository; using checked-out project files.")
+              project_files = list(root.rglob("project.godot"))
+              project_files = [p for p in project_files if ".git" not in p.parts and "godot-bin" not in p.parts]
+              if project_files:
+                  break
 
-          # Some ZIPs contain a top-level wrapper folder. Find project.godot and
-          # move its enclosing project directory to workspace/project.
-          expected = root / "project" / "project.godot"
-          if not expected.is_file():
-              candidates = list(root.glob("*/project/project.godot")) + list(root.glob("*/project.godot"))
-              if candidates:
-                  found = candidates[0]
-                  source_dir = found.parent
-                  if source_dir.name != "project":
-                      target = root / "project"
-                      if target.exists():
-                          shutil.rmtree(target)
-                      shutil.copytree(source_dir, target)
-                  else:
-                      target = root / "project"
-                      if found.parent.resolve() != target.resolve():
-                          if target.exists():
-                              shutil.rmtree(target)
-                          shutil.copytree(source_dir, target)
-          if not expected.is_file():
-              raise SystemExit("Could not find project/project.godot after extraction. Check ZIP structure.")
-          print("Project root:", expected.parent)
+          if not project_files:
+              raise SystemExit(
+                  "ZIP(s) were found/extracted, but no project.godot exists inside them. "
+                  "The uploaded archive may contain documentation/source fragments only, "
+                  "or its project folder is missing."
+              )
+
+          # Select the project.godot with the greatest nearby script/data footprint.
+          def score(p):
+              d = p.parent
+              return sum((d / x).exists() for x in ("scripts", "data", "assets", "scenes"))
+          project_file = max(project_files, key=score)
+          source = project_file.parent
+          target = root / "project"
+          if source.resolve() != target.resolve():
+              if target.exists():
+                  shutil.rmtree(target)
+              shutil.copytree(source, target)
+          print(f"Normalized project root: {target}")
+          print(f"Project file: {target / 'project.godot'}")
           PY
 
-      - name: Diagnose workspace layout
+      - name: Diagnose repository layout
         if: always()
         run: |
           set -Eeuo pipefail
-          pwd
+          echo "Checkout root:"
           ls -la
-          echo "Project file:"
-          find . -maxdepth 4 -name project.godot -type f -print || true
           echo "ZIP files:"
-          find . -maxdepth 3 -name '*.zip' -type f -print || true
+          find . -path './.git' -prune -o -iname '*.zip' -type f -print || true
+          echo "Godot project files:"
+          find . -path './.git' -prune -o -name project.godot -type f -print || true
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -153,14 +160,10 @@ jobs:
           unzip -oq templates.tpz -d "$HOME/.local/share/godot/export_templates/4.3.stable"
 
       - name: Import project headlessly
-        run: |
-          set -Eeuo pipefail
-          godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --editor --path project --quit
+        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --editor --path project --quit
 
       - name: Export Android APK
-        run: |
-          set -Eeuo pipefail
-          godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --path project --export-debug Android artifacts/SAATEA_CASTLE-master-debug.apk
+        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --path project --export-debug Android artifacts/SAATEA_CASTLE-master-debug.apk
 
       - name: Check APK archive integrity
         run: |
@@ -171,7 +174,6 @@ jobs:
       - name: Verify APK and generate reports
         run: |
           set -Eeuo pipefail
-          test -s artifacts/SAATEA_CASTLE-master-debug.apk
           apksigner verify artifacts/SAATEA_CASTLE-master-debug.apk
           python tools/package_report.py
           sha256sum artifacts/SAATEA_CASTLE-master-debug.apk > reports/apk.sha256
@@ -195,5 +197,4 @@ jobs:
           path: |
             reports/**
             artifacts/**
-            project/data/asset_manifest.json
           if-no-files-found: warn
