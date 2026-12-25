@@ -70,6 +70,72 @@ jobs:
               shutil.copytree(source, target)
           print("Normalized project root:", target)
           PY
+      - name: Apply Android ETC2 ASTC compatibility setting and audit export preset
+        run: |
+          set -Eeuo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          cfg = Path("project/project.godot")
+          text = cfg.read_text(encoding="utf-8")
+          key = "rendering/textures/vram_compression/import_etc2_astc"
+
+          # Remove duplicate declarations and insert exactly one enabled setting.
+          text = re.sub(
+              r"(?m)^" + re.escape(key) + r"\s*=.*\n?",
+              "",
+              text
+          )
+
+          section = re.search(r"(?m)^\[rendering\]\s*$", text)
+          if section:
+              pos = section.end()
+              text = text[:pos] + "\n" + key + " = true" + text[pos:]
+          else:
+              text += "\n[rendering]\n" + key + " = true\n"
+
+          cfg.write_text(text, encoding="utf-8")
+          print(f"Applied {key}=true to project/project.godot")
+
+          print("Relevant project settings:")
+          for line in text.splitlines():
+              if (
+                  "android" in line.lower()
+                  or "etc2_astc" in line.lower()
+                  or line.startswith("[rendering")
+              ):
+                  print(line)
+
+          preset = Path("project/export_presets.cfg")
+          if not preset.is_file():
+              raise SystemExit(
+                  "ERROR: project/export_presets.cfg missing; "
+                  "Android export preset is not stored in project."
+              )
+
+          ptext = preset.read_text(encoding="utf-8")
+          if 'name="Android"' not in ptext:
+              raise SystemExit(
+                  'ERROR: export_presets.cfg has no preset named exactly "Android".'
+              )
+
+          print("Export preset file found; Android preset name confirmed.")
+          print("Export preset excerpt:")
+          for line in ptext.splitlines():
+              if (
+                  line.startswith("[preset.")
+                  or line.startswith("name=")
+                  or "platform=" in line
+                  or "runnable=" in line
+                  or "gradle_build" in line
+                  or "custom_template" in line
+                  or "sdk" in line.lower()
+                  or "java" in line.lower()
+              ):
+                  print(line)
+          PY
+
 
       - name: Diagnose repository layout
         if: always()
