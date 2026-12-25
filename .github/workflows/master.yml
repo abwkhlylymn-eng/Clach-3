@@ -161,12 +161,52 @@ jobs:
           unzip -oq godot.zip -d godot-bin
           chmod +x godot-bin/Godot_v4.3-stable_linux.x86_64
 
-      - name: Install Godot export templates
+      - name: Install and verify Godot Android export templates
         run: |
           set -Eeuo pipefail
-          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O templates.tpz
-          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
-          unzip -oq templates.tpz -d "$HOME/.local/share/godot/export_templates/4.3.stable"
+          TEMPLATE_VERSION="4.3.stable"
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/$TEMPLATE_VERSION"
+          TEMPLATE_ARCHIVE="$RUNNER_TEMP/godot_export_templates.tpz"
+          TEMPLATE_STAGE="$RUNNER_TEMP/godot_templates_stage"
+
+          mkdir -p "$TEMPLATE_DIR" "$TEMPLATE_STAGE"
+          curl --fail --location --retry 5 --retry-all-errors \
+            https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz \
+            --output "$TEMPLATE_ARCHIVE"
+
+          # .tpz is a ZIP archive; extract to a staging directory first.
+          unzip -q "$TEMPLATE_ARCHIVE" -d "$TEMPLATE_STAGE"
+
+          echo "Template archive contents:"
+          find "$TEMPLATE_STAGE" -maxdepth 4 -type f | head -100
+
+          # Official archive usually contains a versioned root folder.
+          SOURCE="$TEMPLATE_STAGE"
+          if [ -d "$TEMPLATE_STAGE/templates" ]; then
+            SOURCE="$TEMPLATE_STAGE/templates"
+          fi
+          # Copy archive contents into the exact Godot version directory.
+          cp -a "$SOURCE/." "$TEMPLATE_DIR/"
+
+          echo "Installed template directory:"
+          find "$TEMPLATE_DIR" -maxdepth 3 -type f | head -100
+
+          # Fail early with a clear error if the Android export templates are absent.
+          test -s "$TEMPLATE_DIR/android_debug.apk" || {
+            echo "ERROR: android_debug.apk template missing in $TEMPLATE_DIR"
+            echo "Archive layout:"
+            find "$TEMPLATE_STAGE" -type f
+            exit 1
+          }
+          test -s "$TEMPLATE_DIR/android_release.apk"
+          echo "Godot Android export templates verified."
+
+      - name: Verify Godot export templates before project import
+        run: |
+          set -Eeuo pipefail
+          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_debug.apk"
+          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_release.apk"
+          ls -lh "$HOME/.local/share/godot/export_templates/4.3.stable/android_"*.apk
 
       - name: Import project headlessly
         run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --editor --path project --quit
