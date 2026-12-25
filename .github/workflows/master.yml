@@ -1,4 +1,5 @@
 name: SAATEA CASTLE Master Build
+
 on:
   workflow_dispatch:
   push:
@@ -6,75 +7,177 @@ on:
     paths:
       - 'saatea-castle-master.zip'
       - '.github/workflows/master.yml'
+
+permissions:
+  contents: read
+
 jobs:
   validate-and-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Prepare directories and extract master package
+
+      # Robustly create output folders, even if a previous upload accidentally
+      # left a regular file named reports/artifacts. Extract ZIP safely and
+      # normalize common archive layouts into the expected project/ directory.
+      - name: Prepare workspace and extract project package
         run: |
-          mkdir -p reports artifacts
-          if [ -f saatea-castle-master.zip ]; then
-            unzip -o saatea-castle-master.zip -d .
-          fi
-          test -f project/project.godot
+          set -Eeuo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import zipfile, shutil, sys
+
+          root = Path.cwd()
+          for name in ("reports", "artifacts"):
+              p = root / name
+              if p.exists() and not p.is_dir():
+                  p.unlink()
+              p.mkdir(parents=True, exist_ok=True)
+
+          archive = root / "saatea-castle-master.zip"
+          if archive.is_file():
+              with zipfile.ZipFile(archive) as z:
+                  bad = z.testzip()
+                  if bad:
+                      raise SystemExit(f"ZIP integrity error in member: {bad}")
+                  # Reject absolute paths and parent traversal in archive members.
+                  for item in z.infolist():
+                      dest = (root / item.filename).resolve()
+                      if root.resolve() not in dest.parents and dest != root.resolve():
+                          raise SystemExit(f"Unsafe ZIP path: {item.filename}")
+                  z.extractall(root)
+              print(f"Extracted {archive.name}")
+          else:
+              print("ZIP not found in repository; using checked-out project files.")
+
+          # Some ZIPs contain a top-level wrapper folder. Find project.godot and
+          # move its enclosing project directory to workspace/project.
+          expected = root / "project" / "project.godot"
+          if not expected.is_file():
+              candidates = list(root.glob("*/project/project.godot")) + list(root.glob("*/project.godot"))
+              if candidates:
+                  found = candidates[0]
+                  source_dir = found.parent
+                  if source_dir.name != "project":
+                      target = root / "project"
+                      if target.exists():
+                          shutil.rmtree(target)
+                      shutil.copytree(source_dir, target)
+                  else:
+                      target = root / "project"
+                      if found.parent.resolve() != target.resolve():
+                          if target.exists():
+                              shutil.rmtree(target)
+                          shutil.copytree(source_dir, target)
+          if not expected.is_file():
+              raise SystemExit("Could not find project/project.godot after extraction. Check ZIP structure.")
+          print("Project root:", expected.parent)
+          PY
+
+      - name: Diagnose workspace layout
+        if: always()
+        run: |
+          set -Eeuo pipefail
+          pwd
+          ls -la
+          echo "Project file:"
+          find . -maxdepth 4 -name project.godot -type f -print || true
+          echo "ZIP files:"
+          find . -maxdepth 3 -name '*.zip' -type f -print || true
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Safe housekeeping
         run: |
+          set -Eeuo pipefail
           find project -type d -name .godot -prune -exec rm -rf {} +
           python tools/repair_safe.py
+
       - name: Check required gameplay and commerce files
         run: |
+          set -Eeuo pipefail
+          test -s project/project.godot
           test -s project/scripts/presentation/main.gd
           test -s project/scripts/domain/commerce/commerce_service.gd
           test -s project/data/commerce/catalog.json
           test -s docs/COMMERCE_INTEGRATION_PLAN.md
+
       - name: Validate project and content
         run: |
+          set -Eeuo pipefail
           python tools/validate_project.py
           python tools/validate_data.py
+
       - name: Run domain tests
-        run: python -m unittest discover -s tools -p 'test_*.py' -v
+        run: |
+          set -Eeuo pipefail
+          python -m unittest discover -s tools -p 'test_*.py' -v
+
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Install Android SDK
         uses: android-actions/setup-android@v3
+
       - name: Install Android SDK components
-        run: sdkmanager 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
+        run: |
+          set -Eeuo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
+
       - name: Install Godot 4.3
         run: |
+          set -Eeuo pipefail
           wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip -O godot.zip
-          unzip -q godot.zip -d godot-bin
+          mkdir -p godot-bin
+          unzip -oq godot.zip -d godot-bin
           chmod +x godot-bin/Godot_v4.3-stable_linux.x86_64
-          echo "$PWD/godot-bin" >> "$GITHUB_PATH"
-      - name: Install export templates
+
+      - name: Install Godot export templates
         run: |
+          set -Eeuo pipefail
           wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O templates.tpz
           mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
-          unzip -q templates.tpz -d "$HOME/.local/share/godot/export_templates/4.3.stable"
+          unzip -oq templates.tpz -d "$HOME/.local/share/godot/export_templates/4.3.stable"
+
       - name: Import project headlessly
-        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --editor --path project --quit
+        run: |
+          set -Eeuo pipefail
+          godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --editor --path project --quit
+
       - name: Export Android APK
-        run: godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --path project --export-debug Android artifacts/SAATEA_CASTLE-master-debug.apk
+        run: |
+          set -Eeuo pipefail
+          godot-bin/Godot_v4.3-stable_linux.x86_64 --headless --path project --export-debug Android artifacts/SAATEA_CASTLE-master-debug.apk
+
       - name: Check APK archive integrity
         run: |
+          set -Eeuo pipefail
           test -s artifacts/SAATEA_CASTLE-master-debug.apk
           unzip -t artifacts/SAATEA_CASTLE-master-debug.apk
+
       - name: Verify APK and generate reports
         run: |
+          set -Eeuo pipefail
           test -s artifacts/SAATEA_CASTLE-master-debug.apk
           apksigner verify artifacts/SAATEA_CASTLE-master-debug.apk
           python tools/package_report.py
           sha256sum artifacts/SAATEA_CASTLE-master-debug.apk > reports/apk.sha256
+
       - name: Upload APK and engineering reports
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: saatea-castle-master-build
@@ -82,3 +185,15 @@ jobs:
             artifacts/*.apk
             reports/**
             project/data/asset_manifest.json
+          if-no-files-found: error
+
+      - name: Upload diagnostics even when build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: saatea-castle-build-diagnostics
+          path: |
+            reports/**
+            artifacts/**
+            project/data/asset_manifest.json
+          if-no-files-found: warn
