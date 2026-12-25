@@ -15,7 +15,7 @@ permissions:
 jobs:
   validate-and-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -35,64 +35,46 @@ jobs:
           (root / "reports").mkdir(exist_ok=True)
           (root / "artifacts").mkdir(exist_ok=True)
 
-          # First accept a project already checked into the repository.
-          project_files = list(root.rglob("project.godot"))
-          project_files = [p for p in project_files if ".git" not in p.parts and "godot-bin" not in p.parts]
-
-          # Otherwise search for any ZIP in the checkout, not just one fixed filename.
+          projects = [p for p in root.rglob("project.godot") if ".git" not in p.parts]
           archives = [p for p in root.rglob("*.zip") if ".git" not in p.parts]
-          if not project_files and not archives:
-              listing = sorted(str(p.relative_to(root)) for p in root.iterdir())
-              raise SystemExit(
-                  "NO GAME PROJECT OR ZIP FOUND in repository checkout. "
-                  "Upload the game project files or its ZIP to the repository, then rerun. "
-                  f"Repository root entries: {listing}"
-              )
+
+          if not projects and not archives:
+              raise SystemExit("No project.godot or ZIP found in repository.")
 
           for archive in archives:
-              print(f"Checking archive: {archive.relative_to(root)}")
+              print(f"Checking ZIP: {archive.relative_to(root)}")
               with zipfile.ZipFile(archive) as z:
                   bad = z.testzip()
                   if bad:
-                      raise SystemExit(f"Corrupt ZIP member {bad} in {archive.name}")
+                      raise SystemExit(f"Corrupt ZIP member: {bad}")
                   for item in z.infolist():
                       dest = (root / item.filename).resolve()
                       if root.resolve() not in dest.parents and dest != root.resolve():
-                          raise SystemExit(f"Unsafe ZIP path in {archive.name}: {item.filename}")
+                          raise SystemExit(f"Unsafe ZIP path: {item.filename}")
                   z.extractall(root)
-              project_files = list(root.rglob("project.godot"))
-              project_files = [p for p in project_files if ".git" not in p.parts and "godot-bin" not in p.parts]
-              if project_files:
+              projects = [p for p in root.rglob("project.godot") if ".git" not in p.parts]
+              if projects:
                   break
 
-          if not project_files:
-              raise SystemExit(
-                  "ZIP(s) were found/extracted, but no project.godot exists inside them. "
-                  "The uploaded archive may contain documentation/source fragments only, "
-                  "or its project folder is missing."
-              )
+          if not projects:
+              raise SystemExit("ZIP extracted, but no project.godot was found.")
 
-          # Select the project.godot with the greatest nearby script/data footprint.
           def score(p):
               d = p.parent
               return sum((d / x).exists() for x in ("scripts", "data", "assets", "scenes"))
-          project_file = max(project_files, key=score)
-          source = project_file.parent
+          source = max(projects, key=score).parent
           target = root / "project"
           if source.resolve() != target.resolve():
               if target.exists():
                   shutil.rmtree(target)
               shutil.copytree(source, target)
-          print(f"Normalized project root: {target}")
-          print(f"Project file: {target / 'project.godot'}")
+          print("Normalized project root:", target)
           PY
 
       - name: Diagnose repository layout
         if: always()
         run: |
           set -Eeuo pipefail
-          echo "Checkout root:"
-          ls -la
           echo "ZIP files:"
           find . -path './.git' -prune -o -iname '*.zip' -type f -print || true
           echo "Godot project files:"
@@ -130,19 +112,46 @@ jobs:
           python -m unittest discover -s tools -p 'test_*.py' -v
 
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK
-        uses: android-actions/setup-android@v3
+      # Do not use android-actions/setup-android here. Its SDK bootstrap invokes
+      # sdkmanager package resolution that failed with "Failed to find package tools".
+      - name: Install Android command-line tools directly
+        run: |
+          set -Eeuo pipefail
+          export ANDROID_HOME="$RUNNER_TEMP/android-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl --fail --location --retry 5 --retry-all-errors \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+            --output "$RUNNER_TEMP/android-cli.zip"
+          mkdir -p "$RUNNER_TEMP/android-cli-unpack"
+          unzip -q "$RUNNER_TEMP/android-cli.zip" -d "$RUNNER_TEMP/android-cli-unpack"
+          rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+          mkdir -p "$ANDROID_HOME/cmdline-tools/latest"
+          cp -a "$RUNNER_TEMP/android-cli-unpack/cmdline-tools/." "$ANDROID_HOME/cmdline-tools/latest/"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --version
 
-      - name: Install Android SDK components
+      - name: Accept Android SDK licenses
         run: |
           set -Eeuo pipefail
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
+
+      - name: Install required Android SDK packages
+        run: |
+          set -Eeuo pipefail
+          sdkmanager --verbose \
+            'platform-tools' \
+            'platforms;android-34' \
+            'build-tools;34.0.0'
+          sdkmanager --list_installed
 
       - name: Install Godot 4.3
         run: |
